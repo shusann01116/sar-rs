@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::core::result::Result;
-use image::{imageops, DynamicImage, SubImage};
+use image::{DynamicImage, SubImage, imageops};
 
 use crate::core::symbol::SymbolId;
 
@@ -13,7 +13,7 @@ const SYMBOLS_COLOR: &[u8] = include_bytes!("../../assets/symbols_color.png");
 const SYMBOL_PIXELS: u32 = 64;
 const SYMBOL_WIDTH_NUM: u32 = 16;
 
-#[derive(Eq, Hash, PartialEq)]
+#[derive(Debug, Eq, Hash, PartialEq)]
 enum ImageSheet {
     R,
     G,
@@ -114,39 +114,19 @@ struct ImageIndex {
 
 impl ImageIndex {
     fn get(id: SymbolId) -> Option<Self> {
-        match id.id() {
-            id @ 1..=80 => Some(Self {
-                sheet: ImageSheet::R,
-                index: id,
-            }),
-            id @ 240..=480 => {
-                let offset = match id {
-                    305..400 => 240 + 16,
-                    _ if id > 400 => 240 + 16 * 2,
-                    _ => 240,
-                };
-                Some(Self {
-                    sheet: ImageSheet::G,
-                    index: id - offset,
-                })
-            }
-            id @ 481..=720 => {
-                let offset = match id {
-                    561..641 => 480 + 16,
-                    _ if id > 641 => 480 + 16 * 2,
-                    _ => 480,
-                };
-                Some(Self {
-                    sheet: ImageSheet::B,
-                    index: id - offset,
-                })
-            }
-            id @ 721..=768 => Some(Self {
-                sheet: ImageSheet::Color,
-                index: id - 720,
-            }),
-            _ => None,
-        }
+        let id = id.id();
+        let (sheet, index) = match id {
+            0..=79 => (ImageSheet::R, id),
+            240..=301 => (ImageSheet::G, id - 240),
+            320..=383 => (ImageSheet::G, id - 320 + 64),
+            400..=463 => (ImageSheet::G, id - 400 + 128),
+            480..=543 => (ImageSheet::B, id - 480),
+            560..=623 => (ImageSheet::B, id - 560 + 64),
+            640..=703 => (ImageSheet::B, id - 640 + 128),
+            720..=767 => (ImageSheet::Color, id - 720),
+            _ => return None,
+        };
+        Some(Self { sheet, index })
     }
 }
 
@@ -157,25 +137,69 @@ mod test {
     use super::*;
 
     #[test]
-    fn test_get_image_index() {
-        let index = ImageIndex::get(SymbolId::new(1));
-        assert!(index.is_some());
+    fn test_atlas_group_boundaries() {
+        use ImageSheet::{B, Color, G, R};
+
+        for (id, sheet, tile) in [
+            (0, R, 0),
+            (79, R, 79),
+            (240, G, 0),
+            (301, G, 61),
+            (320, G, 64),
+            (383, G, 127),
+            (400, G, 128),
+            (463, G, 191),
+            (480, B, 0),
+            (543, B, 63),
+            (560, B, 64),
+            (623, B, 127),
+            (640, B, 128),
+            (641, B, 129),
+            (703, B, 191),
+            (720, Color, 0),
+            (767, Color, 47),
+        ] {
+            let index = ImageIndex::get(SymbolId::new(id)).unwrap();
+            assert_eq!((index.sheet, index.index), (sheet, tile), "ID {id}");
+        }
     }
 
     #[test]
-    fn test_get_image() {
-        let resource = Resource::new().unwrap();
-        let image = resource.get_image(SymbolId::new(40)).unwrap();
-        let image2 = resource.get_image(SymbolId::new(41)).unwrap();
-        if let Image::R(image) = image {
-            assert_eq!(image.width(), SYMBOL_PIXELS);
-        } else {
-            panic!("image is not R");
+    fn test_atlas_gaps_are_unsupported() {
+        for gap in [
+            80..240,
+            302..320,
+            384..400,
+            464..480,
+            544..560,
+            624..640,
+            704..720,
+            768..1024,
+        ] {
+            for id in gap {
+                assert!(ImageIndex::get(SymbolId::new(id)).is_none(), "ID {id}");
+            }
         }
-        if let Image::R(image) = image2 {
-            assert_eq!(image.width(), SYMBOL_PIXELS);
-        } else {
-            panic!("image2 is not R");
+    }
+
+    #[test]
+    fn test_mapped_ids_return_full_tiles() {
+        let resource = Resource::new().unwrap();
+        for id in (0..80)
+            .chain(240..302)
+            .chain(320..384)
+            .chain(400..464)
+            .chain(480..544)
+            .chain(560..624)
+            .chain(640..704)
+            .chain(720..768)
+        {
+            let image = resource.get_image(SymbolId::new(id)).unwrap();
+            assert_eq!(
+                image.inner().dimensions(),
+                (SYMBOL_PIXELS, SYMBOL_PIXELS),
+                "ID {id}"
+            );
         }
     }
 }

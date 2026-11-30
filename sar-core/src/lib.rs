@@ -92,14 +92,13 @@
 //! SAR files have the following structure:
 //! - Header (8 bytes)
 //!   - Author ID (4 bytes, big-endian)
-//!   - Number of layers (1 byte)
-//!   - Height (1 byte)
-//!   - Width (1 byte)
+//!   - Packed layer count, width and height (9, 8 and 7 bits respectively, in little-endian order)
 //!   - Sound effect (1 byte)
-//! - Layer data (variable length)
+//! - Layer data (16 bytes per declared layer)
 //!   - Position data (8 bytes per layer)
 //!   - Layer properties (4 bytes per layer)
-//! - Name data (UTF-16LE, up to 13 characters)
+//!   - Additional layer data (4 bytes per layer)
+//! - Name data (UTF-16LE, up to 13 code units)
 //!
 //! ## Error Handling
 //!
