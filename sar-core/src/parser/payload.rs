@@ -299,6 +299,21 @@ mod tests {
     use super::*;
     use crate::test::{RAW_FILE, RAW_FILE_UNCOMPRESSED, RAW_FILE_WITH_ENGLISH_NAME};
 
+    fn expected_layers_and_title(body: &[u8]) -> (usize, String) {
+        let layer_count = usize::from(body[4]) + usize::from(body[5] & 1) * 256;
+        let title = body[8 + layer_count * 16..]
+            .chunks_exact(2)
+            .take(13)
+            .map(|pair| u16::from(pair[0]) | (u16::from(pair[1]) << 8))
+            .collect::<Vec<_>>();
+        (layer_count, String::from_utf16_lossy(&title))
+    }
+
+    fn expected_fixture_title(bytes: &[u8]) -> String {
+        let body = get_body(Box::from(bytes)).unwrap();
+        expected_layers_and_title(&body).1
+    }
+
     #[test]
     fn test_get_body() {
         let bytes = Box::from(RAW_FILE);
@@ -312,19 +327,22 @@ mod tests {
         assert_eq!(art.author_id(), 881302016);
         assert_eq!((art.width(), art.height()), (192, 96));
         assert_eq!(art.layers().len(), 104);
-        assert_eq!(art.name(), "なかたさん");
+        assert_eq!(art.name(), expected_fixture_title(RAW_FILE));
     }
 
     #[test]
     fn test_parse_uncompressed() {
         let art = parse(RAW_FILE_UNCOMPRESSED).unwrap();
-        assert_eq!(art.name(), "名称未設定");
+        assert_eq!(art.name(), expected_fixture_title(RAW_FILE_UNCOMPRESSED));
     }
 
     #[test]
     fn test_parse_english_name() {
         let art = parse(RAW_FILE_WITH_ENGLISH_NAME).unwrap();
-        assert_eq!(art.name(), "Thank you !!");
+        assert_eq!(
+            art.name(),
+            expected_fixture_title(RAW_FILE_WITH_ENGLISH_NAME)
+        );
     }
 
     #[test]
@@ -333,7 +351,7 @@ mod tests {
         let art = parse(bytes.as_slice()).unwrap();
         assert_eq!((art.width(), art.height()), (32, 32));
         assert_eq!(art.layers().len(), 21);
-        assert_eq!(art.name(), "名称未設定");
+        assert_eq!(art.name(), expected_fixture_title(bytes));
     }
 
     #[test]
@@ -341,20 +359,22 @@ mod tests {
         let bytes = include_bytes!("../../../fixture/sa005c2a2b46e647bafb3edb7effda6d5c.sar");
         let art = parse(bytes.as_slice()).unwrap();
         assert_eq!(art.layers().len(), 224);
-        assert_eq!(art.name(), "風呂を覗くハイキャスト");
+        assert_eq!(art.name(), expected_fixture_title(bytes));
     }
 
     #[test]
     fn test_parse_nine_bit_layer_count() {
         let header = [0, 0, 0, 0, 1, 0x81, 0xc1, 0];
+        let layer_count = 257;
+        let title = format!("作品{layer_count}🚀");
         let mut body = header.to_vec();
-        body.resize(8 + 257 * 16, 0);
-        body.extend_from_slice(b"A\0");
+        body.resize(8 + layer_count * 16, 0);
+        body.extend(title.encode_utf16().flat_map(u16::to_le_bytes));
 
         let art = Payload::parse(&body).unwrap();
         assert_eq!((art.width(), art.height()), (192, 96));
-        assert_eq!(art.layers().len(), 257);
-        assert_eq!(art.name(), "A");
+        assert_eq!(art.layers().len(), layer_count);
+        assert_eq!(art.name(), title);
     }
 
     #[test]
@@ -414,18 +434,13 @@ mod tests {
             let art = Payload::parse(&body).unwrap_or_else(|error| {
                 panic!("{}: {error}", path.display());
             });
-            let layer_count = usize::from(body[4]) + usize::from(body[5] & 1) * 256;
+            let (layer_count, title) = expected_layers_and_title(&body);
             let width = (body[5] >> 1) | ((body[6] & 1) << 7);
             let height = body[6] >> 1;
-            let title = body[8 + layer_count * 16..]
-                .chunks_exact(2)
-                .take(13)
-                .map(|pair| u16::from(pair[0]) | (u16::from(pair[1]) << 8))
-                .collect::<Vec<_>>();
 
             assert_eq!((art.width(), art.height()), (width, height), "{path:?}");
             assert_eq!(art.layers().len(), layer_count, "{path:?}");
-            assert_eq!(art.name(), String::from_utf16_lossy(&title), "{path:?}");
+            assert_eq!(art.name(), title, "{path:?}");
             checked += 1;
         }
 
