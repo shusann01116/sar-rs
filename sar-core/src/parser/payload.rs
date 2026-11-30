@@ -1,6 +1,6 @@
 use crate::{
     core::{
-        result::Result,
+        result::{Result, SARError},
         sa::{self, Position, SymbolArt, SymbolArtLayer},
         symbol,
     },
@@ -32,16 +32,20 @@ pub struct Payload {
     header: Header,
     /// Vector of layers that make up the SAR file content
     layers: Vec<Layer>,
-    /// Name of the SAR file in UTF-16LE format (up to 13 characters)
+    /// Name of the SAR file in UTF-16LE format (up to 13 code units)
     name: Vec<u16>,
 }
 
 impl Payload {
     /// Parses a byte slice into a Payload structure
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        let header = Header::parse(&bytes[0..std::mem::size_of::<Header>()])?;
-        let layers = Layers::parse(&bytes[std::mem::size_of::<Header>()..])?.into();
-        let name = Self::parse_name(bytes, &header)?;
+        let header = Header::parse(bytes)?;
+        let layers_end = HEADER_SIZE + LAYER_SIZE * usize::from(header.layers);
+        let layer_bytes = bytes
+            .get(HEADER_SIZE..layers_end)
+            .ok_or(SARError::InvalidFileHeader)?;
+        let layers = Layers::parse(layer_bytes)?.into();
+        let name = Self::parse_name(&bytes[layers_end..]);
 
         Ok(Self {
             header,
@@ -51,23 +55,17 @@ impl Payload {
     }
 
     /// Parses the name field from the byte slice
-    fn parse_name(bytes: &[u8], header: &Header) -> Result<Vec<u16>> {
-        let size_of_header = std::mem::size_of::<Header>();
-        let size_of_layer = std::mem::size_of::<Layer>();
-        let start = size_of_header + size_of_layer * header.layers() as usize;
-
-        let name_bytes = bytes[usize::min(start, bytes.len())..]
+    fn parse_name(bytes: &[u8]) -> Vec<u16> {
+        bytes
             .chunks_exact(2)
-            .take(13) // Name is at most 13 chars
-            .map(|b| u16::from_le_bytes(b.try_into().unwrap()))
-            .collect::<Vec<_>>();
-
-        Ok(name_bytes)
+            .take(13)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .collect()
     }
 }
 
-const HEADER_SIZE_TEAM_FLAG: u8 = 0x40;
-const HEADER_SIZE_NORMAL: u8 = 0x80;
+const HEADER_SIZE: usize = 8;
+const LAYER_SIZE: usize = 16;
 
 impl SymbolArt for Payload {
     type Layer = Layer;
@@ -77,19 +75,11 @@ impl SymbolArt for Payload {
     }
 
     fn height(&self) -> u8 {
-        match self.header.height {
-            HEADER_SIZE_NORMAL => 96,
-            HEADER_SIZE_TEAM_FLAG => 32,
-            _ => panic!("Invalid height having: {}", self.header.height),
-        }
+        self.header.height
     }
 
     fn width(&self) -> u8 {
-        match self.header.height {
-            HEADER_SIZE_NORMAL => 193,
-            HEADER_SIZE_TEAM_FLAG => 32,
-            _ => panic!("Invalid width having: {}", self.header.height),
-        }
+        self.header.width
     }
 
     fn layers(&self) -> Vec<Layer> {
@@ -107,7 +97,7 @@ pub struct Header {
     /// Author ID in big endian format
     pub(super) author_id: u32,
     /// Number of layers in the SAR file
-    pub(super) layers: u8,
+    pub(super) layers: u16,
     /// Height of the SAR file
     pub(super) height: u8,
     /// Width of the SAR file
@@ -119,17 +109,24 @@ pub struct Header {
 impl Header {
     /// Parses a byte slice into a Header structure
     pub(super) fn parse(bytes: &[u8]) -> Result<Self> {
+        let bytes = bytes
+            .get(..HEADER_SIZE)
+            .ok_or(SARError::InvalidFileHeader)?;
+        let metadata = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let layers = (metadata & 0x1ff) as u16;
+        let width = ((metadata >> 9) & 0xff) as u8;
+        let height = ((metadata >> 17) & 0x7f) as u8;
+        if width == 0 || height == 0 {
+            return Err(SARError::InvalidFileHeader);
+        }
+
         Ok(Header {
             author_id: u32::from_be_bytes(bytes[0..4].try_into().unwrap()),
-            layers: bytes[4],
-            height: bytes[5],
-            width: bytes[6],
+            layers,
+            height,
+            width,
             sound_effect: bytes[7],
         })
-    }
-
-    pub(super) fn layers(&self) -> u8 {
-        self.layers
     }
 }
 
@@ -142,7 +139,7 @@ impl Layers {
     /// Parses a byte slice into a Layers structure
     pub(super) fn parse(bytes: &[u8]) -> Result<Self> {
         let layers = bytes
-            .chunks_exact(std::mem::size_of::<Layer>())
+            .chunks_exact(LAYER_SIZE)
             .map(Layer::parse)
             .collect::<Result<Vec<_>>>()?;
 
@@ -244,19 +241,13 @@ impl Layer {
     }
 }
 
-/// The factor used to convert the alpha value to a 8-bit value.
-/// SAR files use a 3-bit alpha value, so we need to scale it up to 8-bit
-///
-/// We use 37 to avoid floating point arithmetic for better performance
-/// 255 / 7 = 36.4285714286
-const ALPHA_FACTOR: u8 = 37;
-
-/// The factor used to convert the color value to a 8-bit value.
-/// SAR files use a 4-bit color value, so we need to scale it up to 8-bit
-///
-/// We use 4 to avoid floating point arithmetic for better performance
-/// 255 / 63 = 4.0476190476
-const COLOR_FACTOR: u8 = 4;
+// SAR's 6-bit RGB and 3-bit opacity palettes, as decoded by PSO2 SymbolArt ThumbnailHandler.
+const RGB: [u8; 64] = [
+    0, 1, 3, 4, 5, 7, 8, 10, 12, 14, 16, 18, 20, 22, 24, 27, 29, 32, 35, 38, 41, 44, 47, 50, 53,
+    56, 60, 63, 67, 71, 75, 79, 83, 87, 91, 95, 100, 104, 109, 114, 118, 123, 128, 133, 138, 144,
+    149, 155, 160, 166, 171, 177, 183, 189, 195, 202, 208, 214, 221, 227, 234, 241, 248, 255,
+];
+const ALPHA: [u8; 8] = [10, 27, 50, 79, 114, 155, 202, 255];
 
 impl SymbolArtLayer for Layer {
     fn top_left(&self) -> Position {
@@ -280,11 +271,12 @@ impl SymbolArtLayer for Layer {
     }
 
     fn color(&self) -> sa::Color {
-        let a = self.alpha.saturating_mul(ALPHA_FACTOR);
-        let r = self.color_r.saturating_mul(COLOR_FACTOR);
-        let g = self.color_g.saturating_mul(COLOR_FACTOR);
-        let b = self.color_b.saturating_mul(COLOR_FACTOR);
-        sa::Color::new(a, r, g, b)
+        sa::Color::new(
+            ALPHA[usize::from(self.alpha)],
+            RGB[usize::from(self.color_r)],
+            RGB[usize::from(self.color_g)],
+            RGB[usize::from(self.color_b)],
+        )
     }
 
     fn is_hidden(&self) -> bool {
@@ -305,10 +297,7 @@ impl Position {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        core::sa::Position,
-        test::{RAW_FILE, RAW_FILE_UNCOMPRESSED},
-    };
+    use crate::test::{RAW_FILE, RAW_FILE_UNCOMPRESSED, RAW_FILE_WITH_ENGLISH_NAME};
 
     #[test]
     fn test_get_body() {
@@ -319,51 +308,127 @@ mod tests {
 
     #[test]
     fn test_parse() {
-        let bytes = Box::from(RAW_FILE);
-        let body = get_body(bytes).unwrap();
-        let payload = Payload::parse(&body).unwrap();
-
-        let expected_name = &[12394, 12363, 12383, 12373, 12435]; // "なかたさん"
-        let expected = Payload {
-            header: Header {
-                author_id: 881302016,
-                layers: 104,
-                height: 128,
-                width: 193,
-                sound_effect: 3,
-            },
-            layers: vec![
-                Layer {
-                    top_left: Position { x: 0, y: 0 },
-                    bottom_left: Position { x: 0, y: 0 },
-                    top_right: Position { x: 0, y: 0 },
-                    bottom_right: Position { x: 0, y: 0 },
-                    is_hidden: false,
-                    symbol_id: 0,
-                    alpha: 0,
-                    color_r: 0,
-                    color_g: 0,
-                    color_b: 0,
-                };
-                104
-            ],
-            name: expected_name.to_vec(),
-        };
-
-        assert_eq!(payload.header, expected.header);
-        assert_eq!(payload.layers.len(), expected.layers.len());
-        assert_eq!(payload.name, expected.name);
+        let art = parse(RAW_FILE).unwrap();
+        assert_eq!(art.author_id(), 881302016);
+        assert_eq!((art.width(), art.height()), (192, 96));
+        assert_eq!(art.layers().len(), 104);
+        assert_eq!(art.name(), "なかたさん");
     }
 
     #[test]
     fn test_parse_uncompressed() {
-        let bytes = Box::from(RAW_FILE_UNCOMPRESSED);
-        let body = get_body(bytes).unwrap();
-        let payload = Payload::parse(&body).unwrap();
+        let art = parse(RAW_FILE_UNCOMPRESSED).unwrap();
+        assert_eq!(art.name(), "名称未設定");
+    }
 
-        assert_eq!(
-            payload.name,
-            vec![84, 104, 97, 110, 107, 32, 121, 111, 117, 32, 33, 33]
-        );
+    #[test]
+    fn test_parse_english_name() {
+        let art = parse(RAW_FILE_WITH_ENGLISH_NAME).unwrap();
+        assert_eq!(art.name(), "Thank you !!");
+    }
+
+    #[test]
+    fn test_parse_team_flag() {
+        let bytes = include_bytes!("../../../fixture/sa0244c3fdfd1afd17fd54d80eee690154.sar");
+        let art = parse(bytes.as_slice()).unwrap();
+        assert_eq!((art.width(), art.height()), (32, 32));
+        assert_eq!(art.layers().len(), 21);
+        assert_eq!(art.name(), "名称未設定");
+    }
+
+    #[test]
+    fn test_long_name_is_not_a_layer() {
+        let bytes = include_bytes!("../../../fixture/sa005c2a2b46e647bafb3edb7effda6d5c.sar");
+        let art = parse(bytes.as_slice()).unwrap();
+        assert_eq!(art.layers().len(), 224);
+        assert_eq!(art.name(), "風呂を覗くハイキャスト");
+    }
+
+    #[test]
+    fn test_parse_nine_bit_layer_count() {
+        let header = [0, 0, 0, 0, 1, 0x81, 0xc1, 0];
+        let mut body = header.to_vec();
+        body.resize(8 + 257 * 16, 0);
+        body.extend_from_slice(b"A\0");
+
+        let art = Payload::parse(&body).unwrap();
+        assert_eq!((art.width(), art.height()), (192, 96));
+        assert_eq!(art.layers().len(), 257);
+        assert_eq!(art.name(), "A");
+    }
+
+    #[test]
+    fn test_truncated_headers_and_layer_records() {
+        for length in 0..12 {
+            assert!(matches!(
+                parse(&RAW_FILE_UNCOMPRESSED[..length]),
+                Err(SARError::InvalidFileHeader)
+            ));
+        }
+        assert!(matches!(parse(&RAW_FILE[..4]), Err(SARError::IoError(_))));
+
+        let mut body = [0; 8 + 15];
+        body[4..7].copy_from_slice(&[1, 0x80, 0xc1]);
+        assert!(matches!(
+            Payload::parse(&body),
+            Err(SARError::InvalidFileHeader)
+        ));
+    }
+
+    #[test]
+    fn test_parse_rejects_zero_dimensions() {
+        for dimensions in [[0, 0xc0], [0x80, 0x01]] {
+            let mut body = [0; 8];
+            body[5..7].copy_from_slice(&dimensions);
+            assert!(matches!(
+                Payload::parse(&body),
+                Err(SARError::InvalidFileHeader)
+            ));
+        }
+    }
+
+    #[test]
+    fn test_layer_palette() {
+        let mut record = [0; 16];
+        for (alpha_index, expected_alpha) in
+            [10, 27, 50, 79, 114, 155, 202, 255].into_iter().enumerate()
+        {
+            let properties = 32u32 | (63 << 6) | ((alpha_index as u32) << 18);
+            record[8..12].copy_from_slice(&properties.to_le_bytes());
+            let color: image::Rgba<u8> = Layer::parse(&record).unwrap().color().into();
+            assert_eq!(color.0, [83, 255, 0, expected_alpha]);
+        }
+    }
+
+    #[test]
+    fn test_parse_fixture_corpus() {
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixture");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(fixtures).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|extension| extension.to_str()) != Some("sar") {
+                continue;
+            }
+
+            let body = get_body(std::fs::read(&path).unwrap().into_boxed_slice()).unwrap();
+            let art = Payload::parse(&body).unwrap_or_else(|error| {
+                panic!("{}: {error}", path.display());
+            });
+            let layer_count = usize::from(body[4]) + usize::from(body[5] & 1) * 256;
+            let width = (body[5] >> 1) | ((body[6] & 1) << 7);
+            let height = body[6] >> 1;
+            let title = body[8 + layer_count * 16..]
+                .chunks_exact(2)
+                .take(13)
+                .map(|pair| u16::from(pair[0]) | (u16::from(pair[1]) << 8))
+                .collect::<Vec<_>>();
+
+            assert_eq!((art.width(), art.height()), (width, height), "{path:?}");
+            assert_eq!(art.layers().len(), layer_count, "{path:?}");
+            assert_eq!(art.name(), String::from_utf16_lossy(&title), "{path:?}");
+            checked += 1;
+        }
+
+        assert!(checked >= 1000, "checked {checked} fixture files");
     }
 }

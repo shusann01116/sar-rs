@@ -1,6 +1,6 @@
-use crate::{core::sa::Color, Result};
-use image::{imageops, GenericImage, ImageBuffer, Pixel, Rgba, RgbaImage};
-use imageproc::geometric_transformations::Projection;
+use crate::{Result, core::sa::Color};
+use image::{ImageBuffer, Rgba, Rgba32FImage, RgbaImage};
+use imageproc::geometric_transformations::{Interpolation, Projection, warp_into};
 use std::sync::mpsc;
 
 use crate::core::{
@@ -46,7 +46,6 @@ where
 ///
 /// The drawer can be configured with various options:
 /// - `with_raise_error`: Controls whether rendering errors should be raised or suppressed
-/// - Canvas size: Default is 256x256 pixels
 /// - `with_chunk_size`: Controls parallel processing of layers (default: 10)
 ///
 /// # Performance
@@ -66,7 +65,6 @@ where
 /// rendering operations.
 pub struct SymbolArtDrawer {
     resource: resource::Resource,
-    canvas_size: (u32, u32),
     chunk_size: usize,
     suppress_failure: bool,
 }
@@ -74,11 +72,9 @@ pub struct SymbolArtDrawer {
 impl SymbolArtDrawer {
     pub fn new() -> Self {
         let resource = resource::Resource::new().unwrap();
-        let canvas_size = (256, 256);
 
         Self {
             resource,
-            canvas_size,
             chunk_size: 10,
             suppress_failure: true,
         }
@@ -94,13 +90,6 @@ impl SymbolArtDrawer {
         self
     }
 
-    fn calc_canvas_size(&self, scale: f32) -> (u32, u32) {
-        (
-            (self.canvas_size.0 as f32 * scale) as u32,
-            (self.canvas_size.1 as f32 * scale) as u32,
-        )
-    }
-
     fn calc_view_size<S>(sa: &S, scale: f32) -> (u32, u32)
     where
         S: SymbolArt,
@@ -111,28 +100,28 @@ impl SymbolArtDrawer {
         )
     }
 
-    fn get_projection<L>(&self, layer: &L, scale: f32) -> Result<Projection>
+    fn get_projection<L>(&self, layer: &L, scale: f32, view_size: (u32, u32)) -> Result<Projection>
     where
         L: SymbolArtLayer,
     {
-        let top_left = layer.top_left();
-        let bottom_left = layer.bottom_left();
-        let top_right = layer.top_right();
-        let bottom_right = layer.bottom_right();
-
-        let symbol_width = self.resource.symbol_pixels as f32;
-        let from = [
-            (0.0, 0.0),
-            (symbol_width, 0.0),
-            (symbol_width, symbol_width),
-            (0.0, symbol_width),
-        ];
+        // The outer edges sit half a texel from the first and last centers.
+        // The tile gets one transparent texel of padding on each side.
+        let edge = self.resource.symbol_pixels as f32 + 0.5;
+        let from = [(0.5, 0.5), (edge, 0.5), (edge, edge), (0.5, edge)];
         let to = [
-            (top_left.x as f32 * scale, top_left.y as f32 * scale),
-            (top_right.x as f32 * scale, top_right.y as f32 * scale),
-            (bottom_right.x as f32 * scale, bottom_right.y as f32 * scale),
-            (bottom_left.x as f32 * scale, bottom_left.y as f32 * scale),
-        ];
+            layer.top_left(),
+            layer.top_right(),
+            layer.bottom_right(),
+            layer.bottom_left(),
+        ]
+        .map(|position| {
+            // SAR geometry is centered at 127.5, and imageproc samples pixel centers
+            // at integer positions.
+            (
+                (f32::from(position.x) - 127.5) * scale + view_size.0 as f32 / 2.0 - 0.5,
+                (f32::from(position.y) - 127.5) * scale + view_size.1 as f32 / 2.0 - 0.5,
+            )
+        });
 
         let projection =
             imageproc::geometric_transformations::Projection::from_control_points(from, to)
@@ -141,34 +130,73 @@ impl SymbolArtDrawer {
         Ok(projection)
     }
 
-    fn render_symbol(base: &mut RgbaImage, symbol: &mut RgbaImage, color: RenderColor) {
-        for (x, y, pixel) in base.enumerate_pixels_mut() {
-            let symbol_pixel = symbol.get_pixel(x, y);
-            if symbol_pixel[3] > 0 {
-                match color {
-                    RenderColor::Color(color) => pixel.blend(&color.into()),
-                    RenderColor::None => {
-                        pixel.blend(symbol_pixel);
-                    }
+    fn render_symbol(
+        canvas: &mut Rgba32FImage,
+        warped: &mut Rgba32FImage,
+        symbol: &RgbaImage,
+        projection: &Projection,
+        tint: Color,
+        full_color: bool,
+    ) {
+        if warped.is_empty() {
+            return;
+        }
+        let tint = [tint.r, tint.g, tint.b, tint.a].map(|channel| f32::from(channel) / 255.0);
+        let mut padded = Rgba32FImage::new(symbol.width() + 2, symbol.height() + 2);
+        for (x, y, pixel) in symbol.enumerate_pixels() {
+            let [r, g, b] = if full_color {
+                [pixel[0], pixel[1], pixel[2]].map(|channel| f32::from(channel) / 255.0)
+            } else {
+                [1.0; 3]
+            };
+            // Filter premultiplied texels so hidden RGB cannot darken a soft edge.
+            let alpha = f32::from(pixel[3]) / 255.0 * tint[3];
+            padded.put_pixel(
+                x + 1,
+                y + 1,
+                Rgba([
+                    r * tint[0] * alpha,
+                    g * tint[1] * alpha,
+                    b * tint[2] * alpha,
+                    alpha,
+                ]),
+            );
+        }
+        warp_into(
+            &padded,
+            projection,
+            Interpolation::Bilinear,
+            Rgba([0.0; 4]),
+            warped,
+        );
+        Self::composite(canvas, warped);
+    }
+
+    fn composite(base: &mut Rgba32FImage, overlay: &Rgba32FImage) {
+        for (dest, src) in base.pixels_mut().zip(overlay.pixels()) {
+            if src[3] > 0.0 {
+                let remaining = 1.0 - src[3];
+                for channel in 0..4 {
+                    dest[channel] = src[channel] + dest[channel] * remaining;
                 }
             }
         }
     }
-}
 
-enum RenderColor {
-    Color(Color),
-    None,
+    fn straight_rgba(pixel: Rgba<f32>) -> Rgba<u8> {
+        let [r, g, b, alpha] = pixel.0;
+        let opacity = (alpha * 255.0).round() as u8;
+        if opacity == 0 {
+            return Rgba([0; 4]);
+        }
+        let [r, g, b] = [r, g, b].map(|channel| (channel * 255.0 / alpha).round() as u8);
+        Rgba([r, g, b, opacity])
+    }
 }
 
 impl Default for SymbolArtDrawer {
     fn default() -> Self {
-        Self {
-            resource: resource::Resource::new().unwrap(),
-            canvas_size: (256, 256),
-            chunk_size: 10,
-            suppress_failure: true,
-        }
+        Self::new()
     }
 }
 
@@ -182,8 +210,9 @@ where
     }
 
     fn draw_with_scale(&self, sa: &S, scale: f32) -> Result<ImageBuffer<Rgba<u8>, Vec<u8>>> {
-        let canvas_size = self.calc_canvas_size(scale);
-        let mut canvas = RgbaImage::from_pixel(canvas_size.0, canvas_size.1, image::Rgba([0; 4]));
+        let view_size = Self::calc_view_size(sa, scale);
+        let (width, height) = view_size;
+        let mut canvas = Rgba32FImage::new(width, height);
 
         let (tx, rx) = mpsc::channel();
         let mut overlays = sa
@@ -193,7 +222,8 @@ where
             .enumerate()
             .filter_map(|(i, chunk)| {
                 let tx = tx.clone();
-                let mut canvas = RgbaImage::new(canvas_size.0, canvas_size.1);
+                let mut canvas = Rgba32FImage::new(width, height);
+                let mut warped = Rgba32FImage::new(width, height);
                 for layer in chunk.iter().rev() {
                     if layer.is_hidden() {
                         continue;
@@ -212,8 +242,7 @@ where
                         }
                     };
 
-                    let mut symbol = RgbaImage::new(canvas_size.0, canvas_size.1);
-                    let projection = match self.get_projection(layer, scale) {
+                    let projection = match self.get_projection(layer, scale, view_size) {
                         Ok(projection) => projection,
                         Err(e) => {
                             if self.suppress_failure {
@@ -225,23 +254,14 @@ where
                         }
                     };
 
-                    imageproc::geometric_transformations::warp_into(
+                    SymbolArtDrawer::render_symbol(
+                        &mut canvas,
+                        &mut warped,
                         &image.inner().to_image(),
                         &projection,
-                        imageproc::geometric_transformations::Interpolation::Nearest,
-                        image::Rgba([0; 4]),
-                        &mut symbol,
+                        layer.color(),
+                        matches!(image, resource::Image::Color(_)),
                     );
-
-                    if let resource::Image::Color(_) = image {
-                        SymbolArtDrawer::render_symbol(&mut canvas, &mut symbol, RenderColor::None);
-                    } else {
-                        SymbolArtDrawer::render_symbol(
-                            &mut canvas,
-                            &mut symbol,
-                            RenderColor::Color(layer.color()),
-                        );
-                    }
                 }
 
                 Some((i, canvas))
@@ -255,57 +275,144 @@ where
 
         overlays.sort_by_key(|(i, _)| *i);
         for (_, overlay) in overlays {
-            imageops::overlay(&mut canvas, &overlay, 0, 0);
+            SymbolArtDrawer::composite(&mut canvas, &overlay);
         }
 
-        let view_size = Self::calc_view_size(sa, scale);
-        Ok(canvas
-            .sub_image(
-                canvas_size.0 / 2 - view_size.0 / 2,
-                canvas_size.1 / 2 - view_size.1 / 2,
-                view_size.0,
-                view_size.1,
-            )
-            .to_image())
+        Ok(RgbaImage::from_fn(width, height, |x, y| {
+            SymbolArtDrawer::straight_rgba(*canvas.get_pixel(x, y))
+        }))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use image::codecs::png::PngEncoder;
-
     use super::*;
     use crate::{parse, test::RAW_FILE};
 
-    #[test]
-    fn test_drawer() {
-        let bytes = Vec::from(RAW_FILE);
-        let sa = parse(bytes).unwrap();
-
-        let drawer = SymbolArtDrawer::new().with_raise_error(true);
-        let image = drawer.draw(&sa).unwrap();
-
-        // Assert
-        let mut buff = Vec::new();
-        image
-            .write_with_encoder(PngEncoder::new(&mut buff))
-            .unwrap();
-        assert_eq!(buff.len(), include_bytes!("fixture/test.png").len());
+    fn project_tile(
+        tile: &RgbaImage,
+        projection: Projection,
+        tint: Color,
+        full_color: bool,
+    ) -> RgbaImage {
+        let mut canvas = Rgba32FImage::new(5, 5);
+        let mut warped = Rgba32FImage::new(5, 5);
+        SymbolArtDrawer::render_symbol(
+            &mut canvas,
+            &mut warped,
+            tile,
+            &projection,
+            tint,
+            full_color,
+        );
+        RgbaImage::from_fn(5, 5, |x, y| {
+            SymbolArtDrawer::straight_rgba(*canvas.get_pixel(x, y))
+        })
     }
 
     #[test]
-    fn test_drawer_with_scale() {
-        let bytes = Vec::from(RAW_FILE);
-        let sa = parse(bytes).unwrap();
+    fn draws_fixture_with_antialiased_edges_at_both_scales() {
+        let sa = parse(RAW_FILE.to_vec()).unwrap();
+        let drawer = SymbolArtDrawer::new().with_raise_error(true);
+        let image = drawer.draw(&sa).unwrap();
+        let scaled = drawer.draw_with_scale(&sa, 2.0).unwrap();
+        assert_eq!(
+            image.dimensions(),
+            (u32::from(sa.width()), u32::from(sa.height()))
+        );
+        assert_eq!(scaled.dimensions(), (image.width() * 2, image.height() * 2));
+        for output in [image, scaled] {
+            assert_eq!(
+                output.get_pixel(output.width() / 2, output.height() / 2)[3],
+                255
+            );
+            assert!(
+                output
+                    .pixels()
+                    .filter(|pixel| (1..255).contains(&pixel[3]))
+                    .count()
+                    > 1
+            );
+        }
+    }
 
-        let drawer = SymbolArtDrawer::default();
-        let image = drawer.draw_with_scale(&sa, 2.0).unwrap();
+    #[test]
+    fn projects_layer_corners_around_the_sar_center_at_both_scales() {
+        let sa = parse(RAW_FILE.to_vec()).unwrap();
+        let layer = &sa.layers()[0];
+        let drawer = SymbolArtDrawer::new();
+        for (scale, size) in [(1.0, (192, 96)), (2.0, (384, 192))] {
+            let projection = drawer.get_projection(layer, scale, size).unwrap();
+            let (x, y) = projection * (0.5, 0.5);
+            // The first pixel center is at SAR coordinate (32, 80) at native size.
+            // At 2x it is a quarter of a SAR coordinate farther outward.
+            let correction = if scale == 1.0 { 0.0 } else { 0.5 };
+            let position = layer.top_left();
+            assert!((x - ((f32::from(position.x) - 32.0) * scale + correction)).abs() < 0.001);
+            assert!((y - ((f32::from(position.y) - 80.0) * scale + correction)).abs() < 0.001);
+        }
+    }
 
-        // Assert
-        let mut buff = Vec::new();
-        image
-            .write_with_encoder(PngEncoder::new(&mut buff))
-            .unwrap();
-        assert_eq!(buff.len(), include_bytes!("fixture/testx2.png").len());
+    #[test]
+    fn draws_an_empty_view_at_a_subpixel_scale() {
+        let sa = parse(RAW_FILE.to_vec()).unwrap();
+        let drawer = SymbolArtDrawer::new();
+        let image = drawer.draw_with_scale(&sa, 0.005).unwrap();
+        assert_eq!(image.dimensions(), (0, 0));
+    }
+
+    #[test]
+    fn composites_translucent_layers_in_order() {
+        let mut canvas = Rgba32FImage::from_pixel(1, 1, Rgba([0.0, 0.0, 0.5, 0.5]));
+        let overlay = Rgba32FImage::from_pixel(1, 1, Rgba([0.5, 0.0, 0.0, 0.5]));
+        SymbolArtDrawer::composite(&mut canvas, &overlay);
+        let pixel = SymbolArtDrawer::straight_rgba(*canvas.get_pixel(0, 0));
+        assert_eq!(pixel, Rgba([170, 0, 85, 191]));
+    }
+
+    #[test]
+    fn multiplies_mask_coverage_by_layer_opacity() {
+        let tile = RgbaImage::from_pixel(1, 1, Rgba([255, 0, 0, 128]));
+        let tint = Color::new(128, 42, 96, 210);
+        let image = project_tile(&tile, Projection::translate(0.0, 0.0), tint, false);
+        assert_eq!(*image.get_pixel(1, 1), Rgba([42, 96, 210, 64]));
+    }
+
+    #[test]
+    fn applies_tint_and_opacity_to_colored_tiles() {
+        let tile = RgbaImage::from_pixel(1, 1, Rgba([200, 128, 64, 128]));
+        let tint = Color::new(128, 128, 255, 64);
+        let image = project_tile(&tile, Projection::translate(0.0, 0.0), tint, true);
+        assert_eq!(*image.get_pixel(1, 1), Rgba([100, 128, 16, 64]));
+    }
+
+    #[test]
+    fn zero_opacity_draws_nothing() {
+        let tile = RgbaImage::from_pixel(1, 1, Rgba([255, 255, 255, 255]));
+        let tint = Color::new(0, 255, 255, 255);
+        for full_color in [true, false] {
+            let image = project_tile(&tile, Projection::translate(0.0, 0.0), tint, full_color);
+            assert!(image.pixels().all(|pixel| *pixel == Rgba([0; 4])));
+        }
+    }
+
+    #[test]
+    fn bilinear_filter_ignores_rgb_of_transparent_neighbors() {
+        let mut tile = RgbaImage::from_pixel(2, 1, Rgba([0, 255, 0, 0]));
+        tile.put_pixel(0, 0, Rgba([255, 0, 0, 255]));
+        let tint = Color::new(255, 255, 255, 255);
+        let image = project_tile(&tile, Projection::translate(-0.5, 0.0), tint, true);
+        assert_eq!(*image.get_pixel(1, 1), Rgba([255, 0, 0, 128]));
+    }
+
+    #[test]
+    fn bilinear_filter_keeps_partial_coverage_at_the_outer_tile_edge() {
+        let tile = RgbaImage::from_pixel(1, 1, Rgba([255, 0, 0, 255]));
+        let tint = Color::new(255, 255, 255, 255);
+        let image = project_tile(&tile, Projection::scale(2.0, 2.0), tint, true);
+        assert_eq!(*image.get_pixel(0, 2), Rgba([0; 4]));
+        assert_eq!(*image.get_pixel(1, 2), Rgba([255, 0, 0, 128]));
+        assert_eq!(*image.get_pixel(2, 2), Rgba([255, 0, 0, 255]));
+        assert_eq!(*image.get_pixel(3, 2), Rgba([255, 0, 0, 128]));
     }
 }

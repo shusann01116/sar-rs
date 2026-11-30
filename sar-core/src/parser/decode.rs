@@ -3,8 +3,8 @@ use std::io::{Cursor, Read};
 use crate::core::result::{Result, SARError};
 use ages_prs::ModernPrsDecoder;
 use blowfish::{
-    cipher::{generic_array::GenericArray, BlockDecrypt, KeyInit},
     BlowfishLE,
+    cipher::{BlockDecrypt, KeyInit, generic_array::GenericArray},
 };
 
 const KEY: &[u8] = &[0x09, 0x07, 0xc1, 0x2b];
@@ -37,12 +37,9 @@ pub enum Compression {
 }
 
 pub fn validate_format(bytes: &[u8]) -> Result<Compression> {
-    if bytes[0..3] != [b's', b'a', b'r'] {
-        return Err(SARError::InvalidFileHeader);
-    }
-    match bytes[3] {
-        0x84 => Ok(Compression::Compressed),
-        0x04 => Ok(Compression::None),
+    match bytes.get(..4) {
+        Some([b's', b'a', b'r', 0x84]) => Ok(Compression::Compressed),
+        Some([b's', b'a', b'r', 0x04]) => Ok(Compression::None),
         _ => Err(SARError::InvalidFileHeader),
     }
 }
